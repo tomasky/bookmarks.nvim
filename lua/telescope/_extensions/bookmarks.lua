@@ -12,12 +12,11 @@ local config = require("bookmarks.config").config
 local actions = require("bookmarks.actions")
 local utils = require("telescope.utils")
 
+--- Icon plus annotation, without repeating what the icon already says: an
+--- "@t buy milk" shows as its keyword icon and the body, a "🎯 fix this" is
+--- shown as typed because its first character is the icon.
 local function get_text(annotation)
-  local ret = actions.ann_icon(annotation)
-  if ret == nil then
-    ret = config.signs.ann.text .. " "
-  end
-  return ret .. annotation
+  return actions.ann_text(annotation) or (config.signs.ann.text .. " " .. annotation)
 end
 
 local function get_list()

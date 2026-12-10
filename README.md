@@ -81,9 +81,11 @@ require('bookmarks').setup {
     ["@n"] = " ", -- mark annotation startswith @n ,signs this icon as `Note`
     -- annotations that do not start with @ use their first character instead
   },
-  on_attach = function(bufnr)
+  on_attach = function(bufnr) -- called once for every buffer that holds a file
     local bm = require "bookmarks"
-    local map = vim.keymap.set
+    local map = function(mode, lhs, rhs)
+      vim.keymap.set(mode, lhs, rhs, { buffer = bufnr })
+    end
     map("n","mm",bm.bookmark_toggle) -- add or remove bookmark at current line
     map("n","mi",bm.bookmark_ann) -- add or edit mark annotation at current line
     map("n","mc",bm.bookmark_clean) -- clean all marks in local buffer

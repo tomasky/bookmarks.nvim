@@ -43,7 +43,9 @@ function M:add(bufnr, signs)
       local virt = s.virt_text and { { s.virt_text, VIRT_HL } } or nil
       api.nvim_buf_set_extmark(bufnr, self.ns, s.lnum - 1, -1, {
         id = s.id,
-        sign_text = s.text or cs.text,
+        -- The extmark is kept even with the sign column off: positions() reads
+        -- the bookmarks' line numbers back from it. Only the decoration goes.
+        sign_text = config.signcolumn and (s.text or cs.text) or nil,
         priority = config.sign_priority,
         sign_hl_group = cs.hl,
         number_hl_group = config.numhl and cs.numhl or nil,

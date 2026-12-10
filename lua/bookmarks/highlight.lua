@@ -7,6 +7,13 @@ local hls = {
   { BookMarksAdd = { "MarkAdd" } },
   { BookMarksAnn = { "MarkAnn" } },
   { BookMarksVirtText = { "Comment" } },
+  -- The number/lines variants are the defaults in config.signs, used when numhl
+  -- or linehl is turned on. They have to be defined too, or the extmarks point
+  -- at highlight groups nobody ever set.
+  { BookMarksAddNr = { "BookMarksAdd", "MarkAdd" } },
+  { BookMarksAddLn = { "BookMarksAdd", "MarkAdd" } },
+  { BookMarksAnnNr = { "BookMarksAnn", "MarkAnn" } },
+  { BookMarksAnnLn = { "BookMarksAnn", "MarkAnn" } },
 }
 
 local function is_hl_set(hl_name)

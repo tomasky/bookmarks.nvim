@@ -98,6 +98,12 @@ end
 local function resolve_default(v)
   if type(v.default) == "function" and v.type ~= "function" then
     return (v.default)()
+  elseif type(v.default) == "table" then
+    -- Hand out a copy. config is mutated at runtime -- config.cache holds the
+    -- bookmarks, the display toggles flip config.signcolumn -- so returning the
+    -- schema's own table would make those changes part of the defaults, and
+    -- every later setup() would inherit them.
+    return vim.deepcopy(v.default)
   else
     return v.default
   end

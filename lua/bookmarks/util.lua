@@ -106,15 +106,62 @@ function M.prompt_yes_no(prompt, callback, prompt_no_cr)
   end
 end
 
-M.write_file = function(path, content)
-  uv.fs_open(path, "w", 438, function(open_err, fd)
-    assert(not open_err, open_err)
-    uv.fs_write(fd, content, -1, function(write_err)
-      assert(not write_err, write_err)
-      uv.fs_close(fd, function(close_err)
-        assert(not close_err, close_err)
+--- Temp path to write through, in the same directory as `path` so the final
+--- rename stays on one filesystem and is therefore atomic. The counter keeps
+--- two writes of the same file (a save still in flight, then another one) from
+--- sharing a temporary and tearing each other up.
+local tmp_seq = 0
+local function tmp_for(path)
+  tmp_seq = tmp_seq + 1
+  return string.format("%s.tmp%d", path, tmp_seq)
+end
+
+--- Remove a file we know exists, ignoring failures: this only runs on an error
+--- path, where the original problem is the one worth reporting.
+local function drop(path)
+  uv.fs_unlink(path, function() end)
+end
+
+--- Write `content` to `path` atomically and call cb(err) when done. The write
+--- goes to a temporary file that is renamed over the target, so an interrupted
+--- write (quit, crash, full disk) leaves the previous file intact instead of a
+--- truncated one -- which would read as "no bookmarks" and then be overwritten.
+M.write_file = function(path, content, cb)
+  local tmp = tmp_for(path)
+  local function fail(err)
+    drop(tmp)
+    if cb then
+      cb(err or "unknown error")
+    end
+  end
+  uv.fs_open(tmp, "w", 438, function(open_err, fd)
+    if not fd then
+      return fail(open_err)
+    end
+    local function write(offset)
+      if offset >= #content then
+        return uv.fs_close(fd, function(close_err)
+          if close_err then
+            return fail(close_err)
+          end
+          uv.fs_rename(tmp, path, function(rename_err)
+            if cb then
+              cb(rename_err)
+            end
+          end)
+        end)
+      end
+      uv.fs_write(fd, content, offset, function(write_err, written)
+        if write_err then
+          return fail(write_err)
+        end
+        if not written or written == 0 then
+          return fail("short write")
+        end
+        write(offset + written)
       end)
-    end)
+    end
+    write(0)
   end)
 end
 
@@ -130,12 +177,31 @@ end
 --- the routing that runs immediately afterwards has to see the file on disk,
 --- and an async write would not have landed yet.
 function M.write_file_sync(path, content)
-  local fd, err = uv.fs_open(path, "w", 438)
+  local tmp = tmp_for(path)
+  local fd, err = uv.fs_open(tmp, "w", 438)
   if not fd then
     return false, err
   end
-  uv.fs_write(fd, content, -1)
-  uv.fs_close(fd)
+  local written = 0
+  while written < #content do
+    local n, write_err = uv.fs_write(fd, content, written)
+    if not n or n == 0 then
+      uv.fs_close(fd)
+      uv.fs_unlink(tmp)
+      return false, write_err or "short write"
+    end
+    written = written + n
+  end
+  local closed, close_err = uv.fs_close(fd)
+  if not closed then
+    uv.fs_unlink(tmp)
+    return false, close_err
+  end
+  local renamed, rename_err = uv.fs_rename(tmp, path)
+  if not renamed then
+    uv.fs_unlink(tmp)
+    return false, rename_err
+  end
   return true
 end
 
@@ -153,30 +219,57 @@ function M.read_file_sync(path)
     uv.fs_close(fd)
     return nil
   end
-  local data = ""
-  if stat.size > 0 then
-    data = uv.fs_read(fd, stat.size, 0)
-    if not data then
-      uv.fs_close(fd)
-      return nil
+  local chunks = {}
+  local offset = 0
+  while offset < stat.size do
+    local data = uv.fs_read(fd, stat.size - offset, offset)
+    -- nil is a read error and a zero-length read means the file shrank under
+    -- us; either way the rest is not there, and callers treat a short result as
+    -- undecodable rather than as a smaller file.
+    if not data or #data == 0 then
+      break
     end
+    chunks[#chunks + 1] = data
+    offset = offset + #data
   end
   uv.fs_close(fd)
-  return data
+  return table.concat(chunks)
 end
 
+--- Read `path` asynchronously and call cb(data, err). A read that yields less
+--- than the file's size is retried: one fs_read is not guaranteed to return the
+--- whole file, and a truncated buffer would fail to decode.
 M.read_file = function(path, callback)
-  uv.fs_open(path, "r", 438, function(err, fd)
-    assert(not err, err)
-    uv.fs_fstat(fd, function(err, stat)
-      assert(not err, err)
-      uv.fs_read(fd, stat.size, 0, function(err, data)
-        assert(not err, err)
-        uv.fs_close(fd, function(err)
-          assert(not err, err)
-          callback(data)
+  uv.fs_open(path, "r", 438, function(open_err, fd)
+    if not fd then
+      return callback(nil, open_err)
+    end
+    uv.fs_fstat(fd, function(stat_err, stat)
+      if not stat then
+        uv.fs_close(fd)
+        return callback(nil, stat_err)
+      end
+      local chunks = {}
+      local function read(offset)
+        if offset >= stat.size then
+          return uv.fs_close(fd, function(close_err)
+            callback(table.concat(chunks), close_err)
+          end)
+        end
+        uv.fs_read(fd, stat.size - offset, offset, function(read_err, data)
+          if read_err then
+            uv.fs_close(fd)
+            return callback(nil, read_err)
+          end
+          if not data or #data == 0 then
+            uv.fs_close(fd)
+            return callback(nil, "short read")
+          end
+          chunks[#chunks + 1] = data
+          read(offset + #data)
         end)
-      end)
+      end
+      read(0)
     end)
   end)
 end
@@ -215,7 +308,9 @@ function M.setqflist(content, opts)
     end
   end
   opts = opts or {}
-  opts.open = (opts.open ~= nil) and opts.open or true
+  if opts.open == nil then
+    opts.open = true
+  end
   vim.fn.setqflist({}, " ", { title = "Bookmarks", id = "$", items = content })
   if not opts.open then
     return

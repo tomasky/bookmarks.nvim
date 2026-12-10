@@ -28,32 +28,27 @@ local function autocmd(event, opts)
   nvim.autocmd(event, opts0)
 end
 
-local function on_detach(_, bufnr)
-  M.detach(bufnr, true)
-end
-
 M.attach = void(function(bufnr)
   bufnr = bufnr or current_buf()
   scheduler()
   actions.loadBookmarks()
-  if config.config.on_attach then
-    config.config.on_attach(bufnr)
-  end
   if not api.nvim_buf_is_loaded(bufnr) then
     return
   end
-  api.nvim_buf_attach(bufnr, false, {
-    on_detach = on_detach,
-  })
+  -- Registers the buffer and runs the user's on_attach hook for it. Every
+  -- buffer gets the hook, not just the one nvim started with, which is what
+  -- makes buffer-local keymaps in on_attach work.
+  actions.attach_to_buffer(bufnr)
 end)
 
 M.detach_all = void(function(bufnr)
   bufnr = bufnr or current_buf()
-  scheduler()
-  -- Save first: positions are read back from the extmarks, so the signs must
-  -- still be alive when we persist.
+  -- No scheduler() here, on purpose: this runs from VimLeavePre, and a yield
+  -- would put the save on the event loop nvim is about to stop. The write is
+  -- synchronous for the same reason. Save first: positions are read back from
+  -- the extmarks, so the signs must still be alive when we persist.
   if config.config.save_on_exit then
-    actions.saveBookmarks()
+    actions.saveBookmarks({ sync = true })
   end
   actions.detach(bufnr)
 end)

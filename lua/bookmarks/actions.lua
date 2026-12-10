@@ -21,6 +21,7 @@ local reading = {} -- [root] = true, a read of its scope file is in flight
 local dirty = false -- true when config.cache.data holds changes not yet written
 local digests = {} -- [path] = hash of the text last written there
 local global_broken = false -- true when the global file is there but unreadable
+local broken_scopes = {} -- [root] = true, its scope file is there but unreadable
 
 local function alloc_id()
   next_id = next_id + 1
@@ -94,6 +95,8 @@ local function ann_text(ann)
   return body == "" and nil or body
 end
 
+M.ann_text = ann_text
+
 --- Build the sign descriptor for a mark. The mark's id is stable, so the
 --- extmark keeps its identity and Neovim moves it automatically on edits.
 local function sign_of(lnum, mark)
@@ -166,6 +169,9 @@ local function clear_scope_cache()
   scope_of = {}
   loaded = {}
   reading = {}
+  -- A scope file may have been fixed or removed since, so the next read gets a
+  -- fresh chance rather than staying marked unreadable for the session.
+  broken_scopes = {}
 end
 
 local resync
@@ -295,6 +301,10 @@ M.bookmark_toggle = function()
   if not file then
     return
   end
+  -- The cache is only as current as the last resync, so look for the bookmark
+  -- under the cursor after folding in any edits -- otherwise a line that moved
+  -- since it was marked is neither found nor removed.
+  resync(bufnr)
   local marks = config.cache.data[file]
   if marks and marks[tostring(lnum)] then
     del_mark(bufnr, lnum)
@@ -328,7 +338,7 @@ M.bookmark_ann = function()
   local bufnr = current_buf()
   local lnum = api.nvim_win_get_cursor(0)[1]
   local mark = M.bookmark_line(lnum, bufnr)
-  vim.ui.input({ prompt = "Edit:", default = mark.a }, function(answer)
+  vim.ui.input({ prompt = "Edit:", default = mark and mark.a or nil }, function(answer)
     if answer == nil then
       return
     end
@@ -429,6 +439,17 @@ attach_to_buffer = function(bufnr)
       path_cache[bufnr] = nil
     end,
   })
+  -- Per buffer, not once at startup: the hook is documented as the place to set
+  -- buffer-local keymaps, so every buffer that gets bookmarks has to see it.
+  if config.on_attach then
+    config.on_attach(bufnr)
+  end
+end
+
+--- Register a buffer without repainting it, running the on_attach hook for a
+--- buffer that has never been seen.
+function M.attach_to_buffer(bufnr)
+  attach_to_buffer(bufnr)
 end
 
 --- Read the extmarks back and rewrite `config.cache.data` line numbers and line
@@ -484,6 +505,9 @@ local function try_resync(bufnr)
   end
 
   if duplicates then
+    -- The collapsed marks are gone from the cache, so this is a change to
+    -- persist like any other.
+    changed = true
     for _, id in ipairs(duplicates) do
       signs:del(bufnr, id)
     end
@@ -750,7 +774,9 @@ function M.loadBookmarks(opts)
 
   local function read_global(data)
     if data then
-      local decoded = codec.decode(data)
+      -- An empty file is a fresh one, not a broken one: decode() answers nil
+      -- for "" and the empty string must not be mistaken for unreadable.
+      local decoded = data == "" and { data = {} } or codec.decode(data)
       if decoded then
         config.cache = decoded
         -- The cache was replaced wholesale, so drop every cached tick: the
@@ -795,7 +821,20 @@ function M.loadBookmarks(opts)
     read_global(nil)
     return
   end
-  utils.read_file(config.save_file, read_global)
+  utils.read_file(config.save_file, function(data, err)
+    if data == nil then
+      -- Unreadable (permissions, I/O error, a file that vanished). Leave the
+      -- cache as it is and refuse to write the global file for the rest of the
+      -- session: a save would put this session's handful of bookmarks where
+      -- the file's contents used to be. Scopes are still loaded below, so a
+      -- project that keeps its bookmarks in a .bms file keeps working.
+      global_broken = true
+      utils.warn("bookmarks: cannot read %s (%s), leaving it untouched", config.save_file, err or "unknown error")
+      read_global(nil)
+      return
+    end
+    read_global(data)
+  end)
 end
 
 --- Re-read the bookmarks file, drop entries whose file is gone, repaint the
@@ -825,7 +864,7 @@ end
 --- async, so `cb` fires once the cache holds it and the loaded buffers have
 --- been repainted.
 ensure_scope = function(root, cb)
-  if loaded[root] or reading[root] then
+  if loaded[root] or reading[root] or broken_scopes[root] then
     if cb then
       cb()
     end
@@ -842,7 +881,7 @@ ensure_scope = function(root, cb)
   -- not be treated as loaded by flush(), or quitting mid-read would rewrite
   -- its file as empty and throw its bookmarks away.
   reading[root] = true
-  utils.read_file(path, function(data)
+  utils.read_file(path, function(data, err)
     -- Hop back to the main loop before touching the cache or the buffer API.
     -- The scope may also have been switched off while the read was in flight,
     -- in which case reading[root] is gone and the result is dropped.
@@ -854,9 +893,30 @@ ensure_scope = function(root, cb)
         return
       end
       reading[root] = nil
+      if data == nil then
+        -- Unreadable. Mark it broken so it is not retried on every repaint,
+        -- and so flush() leaves the file alone instead of writing an empty
+        -- bucket over bookmarks this session never saw.
+        broken_scopes[root] = true
+        utils.warn("bookmarks: cannot read %s (%s), leaving it untouched", path, err or "unknown error")
+        if cb then
+          cb()
+        end
+        return
+      end
       -- A scope file created by hand may be empty; treat that as "no
-      -- bookmarks" rather than blowing up on a decode error.
-      local decoded = codec.decode(data) or { data = {} }
+      -- bookmarks" rather than blowing up on a decode error. Only the empty
+      -- file gets that treatment: other undecodable contents are a problem the
+      -- file has, and must not be overwritten.
+      local decoded = data == "" and { data = {} } or codec.decode(data)
+      if not decoded then
+        broken_scopes[root] = true
+        utils.warn("bookmarks: cannot read %s, leaving it untouched", path)
+        if cb then
+          cb()
+        end
+        return
+      end
       -- Scope entries win over the global file for the same path: a file
       -- inside a scope keeps all of its bookmarks there.
       for rel, marks in pairs(decoded.data) do
@@ -890,13 +950,36 @@ end
 --- per file instead of a second copy of everything. `dirty` cannot do this job
 --- -- it is one bit for the whole cache, and answers a different question
 --- ("is there anything to write at all").
-local function write_one(path, data)
+--- `sync` is for the exit path, where the process stops before an async write
+--- could land. The digest is recorded only once the write has succeeded: doing
+--- it up front would make the next flush skip a file that never made it to
+--- disk, which is how a bookmark quietly disappears.
+local function write_one(path, data, sync)
   local encoded = codec.encode({ data = data })
   local digest = vim.fn.sha256(encoded)
-  if digests[path] ~= digest then
-    utils.write_file(path, encoded)
-    digests[path] = digest
+  if digests[path] == digest then
+    return
   end
+  local function failed(err)
+    dirty = true
+    utils.warn("bookmarks: cannot write %s (%s)", path, err or "unknown error")
+  end
+  if sync then
+    local ok, err = utils.write_file_sync(path, encoded)
+    if not ok then
+      failed(err)
+    else
+      digests[path] = digest
+    end
+    return
+  end
+  utils.write_file(path, encoded, function(err)
+    if err then
+      failed(err)
+    else
+      digests[path] = digest
+    end
+  end)
 end
 
 --- Write the cache out, split between the global file and one file per scope.
@@ -912,7 +995,7 @@ end
 --- end of a flush, so it means "config.cache.data holds changes not yet
 --- written", and a session that only looked at its bookmarks -- the common one
 --- -- never encodes or writes anything at all.
-local function flush()
+local function flush(sync)
   if not dirty then
     return
   end
@@ -936,7 +1019,7 @@ local function flush()
   end
 
   if not global_broken then
-    write_one(config.save_file, global)
+    write_one(config.save_file, global, sync)
   end
 
   -- Every loaded scope gets written, not just the ones still holding marks: a
@@ -951,11 +1034,14 @@ local function flush()
     if not utils.path_exists(path) then
       loaded[root] = nil
       digests[path] = nil
+    elseif broken_scopes[root] then
+      -- Could not be read, so the cache is not the whole story for this scope
+      -- and replacing the file would throw away what it holds.
     elseif loaded[root] then
       -- Read into this session, so the cache is the whole story for this
       -- scope and the file can be replaced outright -- which is how a deleted
       -- bookmark stays deleted.
-      write_one(path, bucket)
+      write_one(path, bucket, sync)
     else
       -- Never read into this session, so the cache only knows about the files
       -- this session touched. Everything else has to come from the file:
@@ -964,13 +1050,24 @@ local function flush()
       -- looking at -- and the file fills in the files memory has never seen.
       local disk = utils.read_file_sync(path)
       if disk then
-        local decoded = codec.decode(disk)
-        for rel, marks in pairs(decoded and decoded.data or {}) do
-          if bucket[rel] == nil then
-            bucket[rel] = marks
+        -- An empty file is a scope with no bookmarks yet, not a broken one.
+        local decoded = disk == "" and { data = {} } or codec.decode(disk)
+        if decoded then
+          for rel, marks in pairs(decoded.data) do
+            if bucket[rel] == nil then
+              bucket[rel] = marks
+            end
           end
+          write_one(path, bucket, sync)
+        else
+          -- Undecodable, so the merge would have nothing to merge and the
+          -- write would replace the file with just what this session holds.
+          broken_scopes[root] = true
+          utils.warn("bookmarks: cannot read %s, leaving it untouched", path)
         end
-        write_one(path, bucket)
+      else
+        -- Could not be read at all: same risk as above.
+        utils.warn("bookmarks: cannot read %s, leaving it untouched", path)
       end
     end
   end
@@ -979,7 +1076,10 @@ local function flush()
   dirty = false
 end
 
---- Persist the cache. `opts.prune` additionally drops entries whose file is
+--- Persist the cache. `opts.sync` writes synchronously: the exit path needs it,
+--- because the process stops before an async write could land.
+---
+--- `opts.prune` additionally drops entries whose file is
 --- gone and rewrites the cache if that removed anything. The first write is
 --- deliberately not gated on the prune: the prune is a best-effort cleanup
 --- that can be cut short, and a stat that never returns must never cost us the
@@ -987,11 +1087,11 @@ end
 --- read an unmounted drive as a mass deletion.
 function M.saveBookmarks(opts)
   M.sync_all()
-  flush()
+  flush(opts and opts.sync)
   if opts and opts.prune then
     M.prune_dead(function(removed)
       if removed then
-        flush()
+        flush(opts and opts.sync)
       end
     end)
   end
