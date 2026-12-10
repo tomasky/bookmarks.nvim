@@ -69,6 +69,9 @@ M.schema = {
   },
 }
 
+-- Neovim 0.11 deprecated the table form in favor of positional parameters.
+local validate_args = vim.fn.has("nvim-0.11") == 1
+
 local warn = function(s, ...)
   vim.notify(s:format(...), vim.log.levels.WARN, { title = "bookmarks" })
 end
@@ -80,9 +83,13 @@ local function validate_config(config)
       warn("bookmarks: Ignoring invalid configuration field '%s'", k)
     elseif kschema.type then
       if type(kschema.type) == "string" then
-        vim.validate({
-          [k] = { v, kschema.type },
-        })
+        if validate_args then
+          vim.validate(k, v, kschema.type)
+        else
+          vim.validate({
+            [k] = { v, kschema.type },
+          })
+        end
       end
     end
   end
